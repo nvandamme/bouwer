@@ -58,6 +58,7 @@ export struct AppState {
     selected_model: string,
     selected_target: string,
     selected_version: string,
+    snapshot_revision: string,
     show_about: bool,
     show_rcs: bool,
     show_snapshots: bool,
@@ -149,7 +150,7 @@ export global StateBridge {
     callback show_rcs_toggled(ShowRcsData);
     callback show_snapshots_toggled(ShowSnapshotsData);
     callback update_build_preview(BuildData);
-    callback version_changed(string);
+    callback version_changed(string, string);
 }
 
 export component AppWindow inherits Window {
@@ -234,7 +235,17 @@ export component AppWindow inherits Window {
                 horizontal-stretch: 1;
 
                 selected(val) => {
-                    StateBridge.version_changed(val);
+                    StateBridge.version_changed(val, root.state.selected_target);
+                }
+            }
+
+            Text {
+                text: root.state.selected_version + " #" + root.state.snapshot_revision;
+                visible: root.state.snapshot_revision != "";
+                vertical-alignment: center;
+
+                Tooltip {
+                    text: @markdown("Upstream snapshot revision; revisions roll as snapshots rebuild");
                 }
             }
 

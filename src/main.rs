@@ -187,9 +187,16 @@ fn setup_callbacks(
     }));
 
     state_bridge.on_load_preset_requested(clone!(
-        (ui_weak, core, cache, get_image_builder),
+        (ui_weak, core, cache, client, get_image_builder),
         move |version| {
-            on_load_preset(&ui_weak, &core, &cache, &get_image_builder, &version);
+            on_load_preset(
+                &ui_weak,
+                &core,
+                &cache,
+                &client,
+                &get_image_builder,
+                &version,
+            );
         }
     ));
 
@@ -245,9 +252,9 @@ fn setup_callbacks(
     }));
 
     state_bridge.on_profile_selected(clone!(
-        (ui_weak, core, cache, get_image_builder),
+        (ui_weak, core, cache, client, get_image_builder),
         move |data| {
-            on_profile_selected(&ui_weak, &core, &cache, &get_image_builder, &data);
+            on_profile_selected(&ui_weak, &core, &cache, &client, &get_image_builder, &data);
         }
     ));
 
@@ -263,8 +270,8 @@ fn setup_callbacks(
         on_show_snapshots_toggled(&ui_weak, &core, &client, data);
     }));
 
-    state_bridge.on_version_changed(clone!((ui_weak, core, client), move |version| {
-        on_version_changed(&ui_weak, &core, &client, &version);
+    state_bridge.on_version_changed(clone!((ui_weak, core, client), move |version, target| {
+        on_version_changed(&ui_weak, &core, &client, &version, &target);
     }));
 
     state_bridge.on_update_build_preview(clone!((ui_weak, core), move |data| {
@@ -733,38 +740,61 @@ fn on_load_preset(
     ui_weak: &slint::Weak<AppWindow>,
     core: &SharedCore,
     cache: &MetadataCache,
+    client: &OpenWrtClient,
     get_image_builder: &GetImageBuilderFn,
     version: &SharedString,
 ) {
     ui_weak.switch_state_to(UIState::Idle(None));
     let version = version.as_str().into();
+    tokio::spawn(pick_and_load_preset(
+        ui_weak.clone(),
+        core.clone(),
+        cache.clone(),
+        client.clone(),
+        get_image_builder.clone(),
+        version,
+    ));
+}
 
-    let future = clone!((ui_weak, core, cache, get_image_builder), async move {
-        let picker = rfd::AsyncFileDialog::new()
-            .add_filter("JSON files", &["json"])
-            .set_title("Load Preset")
-            .pick_file();
+async fn pick_and_load_preset(
+    ui_weak: slint::Weak<AppWindow>,
+    core: SharedCore,
+    cache: MetadataCache,
+    client: OpenWrtClient,
+    get_image_builder: GetImageBuilderFn,
+    version: Version,
+) {
+    let picker = rfd::AsyncFileDialog::new()
+        .add_filter("JSON files", &["json"])
+        .set_title("Load Preset")
+        .pick_file();
 
-        let Some(path) = picker.await else {
-            ui_weak.switch_state_to(UIState::Idle(None));
-            return;
-        };
+    let Some(path) = picker.await else {
+        ui_weak.switch_state_to(UIState::Idle(None));
+        return;
+    };
 
-        ui_weak.switch_state_to(UIState::LoadingPreset);
+    ui_weak.switch_state_to(UIState::LoadingPreset);
 
-        let path = PathBuf::from(path);
-        if let Err(e) =
-            load_preset_from_path(&ui_weak, &core, &path, cache, &get_image_builder, &version).await
-        {
-            eprintln!("Error loading preset: {e}");
-            let msg = format!("{e}");
-            ui_weak.update_state(move |s| {
-                s.set_notification(Notification::Error, Some(&msg));
-                s.switch_to(UIState::Idle(None));
-            });
-        }
-    });
-    tokio::spawn(future);
+    let path = PathBuf::from(path);
+    if let Err(e) = load_preset_from_path(
+        &ui_weak,
+        &core,
+        &path,
+        cache,
+        &client,
+        &get_image_builder,
+        &version,
+    )
+    .await
+    {
+        eprintln!("Error loading preset: {e}");
+        let msg = format!("{e}");
+        ui_weak.update_state(move |s| {
+            s.set_notification(Notification::Error, Some(&msg));
+            s.switch_to(UIState::Idle(None));
+        });
+    }
 }
 
 fn on_save_preset(ui_weak: &slint::Weak<AppWindow>, data: BuildData) {
@@ -929,6 +959,7 @@ fn on_profile_selected(
     ui_weak: &slint::Weak<AppWindow>,
     core: &SharedCore,
     cache: &MetadataCache,
+    client: &OpenWrtClient,
     get_image_builder: &GetImageBuilderFn,
     data: &ProfileData,
 ) {
@@ -948,9 +979,17 @@ fn on_profile_selected(
         s.switch_to(UIState::FetchingPackages);
     }));
 
-    let version = data.version.as_str().into();
+    let version: Version = data.version.as_str().into();
     let target = profile.target.clone();
     let profile_id = profile.id.clone();
+    let revision_version = version.clone();
+    let revision_target = target.clone();
+    tokio::spawn(clone!(
+        (ui_weak, client, revision_version, revision_target),
+        async move {
+            update_snapshot_revision(&ui_weak, &client, &revision_version, &revision_target).await;
+        }
+    ));
 
     let future = clone!((ui_weak, core, cache, get_image_builder), async move {
         let exists = set_image_exists(&ui_weak, &get_image_builder, &version, &target, false).await;
@@ -1007,6 +1046,7 @@ fn on_show_snapshots_toggled(
 
     ui_weak.update_state(move |s| {
         s.versions = Rc::new(VecModel::from(filtered)).into();
+        s.snapshot_revision = SharedString::new();
     });
 
     // The rebuilt model resets the combo to its first entry; follow it so
@@ -1069,14 +1109,39 @@ fn notify_profiles_failed(ui_weak: &slint::Weak<AppWindow>, version: &Version) {
     });
 }
 
+/// Refreshes the displayed snapshot revision (`SNAPSHOT #<revision>`) for
+/// the current version/target pair. Clears it for releases and when the
+/// fetch fails; revisions roll upstream, so this is never cached.
+async fn update_snapshot_revision(
+    ui_weak: &slint::Weak<AppWindow>,
+    client: &OpenWrtClient,
+    version: &Version,
+    target: &Target,
+) {
+    if !version.snapshot {
+        ui_weak.update_state(|s| s.snapshot_revision = SharedString::new());
+        return;
+    }
+    let revision = client
+        .fetch_snapshot_revision(version, target)
+        .await
+        .unwrap_or_default();
+    ui_weak.update_state(move |s| {
+        s.snapshot_revision = revision.into();
+    });
+}
+
 fn on_version_changed(
     ui_weak: &slint::Weak<AppWindow>,
     core: &SharedCore,
     client: &OpenWrtClient,
     version: &SharedString,
+    target: &SharedString,
 ) {
     let version: Version = version.as_str().into();
+    let target: Target = target.as_str().into();
     tokio::spawn(clone!((ui_weak, client, core), async move {
+        update_snapshot_revision(&ui_weak, &client, &version, &target).await;
         if load_profiles_for_version(&ui_weak, &core, &client, &version)
             .await
             .is_err()
@@ -1325,6 +1390,7 @@ async fn load_preset_from_path(
     core: &SharedCore,
     path: &Path,
     cache: MetadataCache,
+    client: &OpenWrtClient,
     get_image_builder: &GetImageBuilderFn,
     version: &Version,
 ) -> anyhow::Result<()> {
@@ -1377,6 +1443,7 @@ async fn load_preset_from_path(
     }));
 
     let exists = set_image_exists(ui_weak, get_image_builder, version, &target, false).await;
+    update_snapshot_revision(ui_weak, client, version, &target).await;
     if !exists {
         ui_weak.switch_state_to(UIState::Idle(None));
         return Ok(());
