@@ -39,9 +39,11 @@ use builder::{BuildArgs, ImageBuilder};
 use cache::MetadataCache;
 use client::OpenWrtClient;
 use config::Config;
-use containers::Containers;
+use containers::{Containers, DownloadedImage};
 use device::Device;
-use domain::{ImageTag, PackageList, Preset, ProfileId, ProfileList, Target, Version};
+use domain::{
+    ImageTag, PackageList, Preset, ProfileId, ProfileList, Target, Version, format_image_date,
+};
 use ssh::{Ssh, SshOptions};
 use state::{AppWindowExt, AppWindowWeakExt, Notification, UIState};
 
@@ -173,6 +175,10 @@ fn setup_callbacks(
 
     state_bridge.on_delete_builder_requested(clone!((ui_weak, get_image_builder), move |data| {
         on_delete_builder(&ui_weak, &get_image_builder, &data);
+    }));
+
+    state_bridge.on_update_builder_requested(clone!((ui_weak, get_image_builder), move |data| {
+        on_update_builder(&ui_weak, &get_image_builder, &data);
     }));
 
     state_bridge.on_fetch_from_device_requested(clone!(
@@ -491,7 +497,57 @@ fn on_delete_builder(
     }));
 }
 
+/// Pulls the builder image, reporting layer progress to the status UI.
 #[allow(clippy::cast_precision_loss)]
+async fn pull_with_progress(ui_weak: &slint::Weak<AppWindow>, image_builder: &ImageBuilder) {
+    let mut stream = image_builder.download();
+    let mut current_progress = 0.0f32;
+    let mut layers = HashMap::<String, (i64, i64)>::new();
+
+    while let Some(pull_result) = stream.next().await {
+        let Ok(info) = pull_result else {
+            let msg = format!("Pull error: {}", pull_result.unwrap_err());
+            eprintln!("{msg}");
+            ui_weak.set_notification(Notification::Error, Some(&msg));
+            break;
+        };
+
+        if let (Some(id), Some(pd)) = (info.id, info.progress_detail.as_ref())
+            && let (Some(current), Some(total)) = (pd.current, pd.total)
+            && total > 0
+        {
+            layers.insert(id, (current, total));
+        }
+
+        let total_current: i64 = layers.values().map(|&(c, _)| c).sum();
+        let total_sum: i64 = layers.values().map(|&(_, t)| t).sum();
+
+        let status_text = if total_sum > 0 {
+            current_progress = current_progress.max(total_current as f32 / total_sum as f32);
+            let current_mib = total_current as f64 / SIZE_MB;
+            let total_mib = total_sum as f64 / SIZE_MB;
+            format!("Downloading image builder: {current_mib:.2} / {total_mib:.2} MB")
+        } else {
+            current_progress = (current_progress + 0.001).min(0.99);
+            "Downloading image builder".to_string()
+        };
+
+        if !status_text.is_empty() {
+            use std::io::{self, Write};
+            print!("\r\x1b[K{status_text}");
+            let _ = io::stdout().flush();
+        }
+
+        ui_weak.switch_state_to(UIState::DownloadingBuilder {
+            progress: Some(current_progress),
+            status: Some(status_text),
+        });
+    }
+
+    println!();
+    drop(stream);
+}
+
 fn on_download_builder(
     ui_weak: &slint::Weak<AppWindow>,
     core: &SharedCore,
@@ -525,52 +581,7 @@ fn on_download_builder(
             }
         };
 
-        let mut stream = image_builder.download();
-        let mut current_progress = 0.0f32;
-        let mut layers = HashMap::<String, (i64, i64)>::new();
-
-        while let Some(pull_result) = stream.next().await {
-            let Ok(info) = pull_result else {
-                let msg = format!("Pull error: {}", pull_result.unwrap_err());
-                eprintln!("{msg}");
-                ui_weak.set_notification(Notification::Error, Some(&msg));
-                break;
-            };
-
-            if let (Some(id), Some(pd)) = (info.id, info.progress_detail.as_ref())
-                && let (Some(current), Some(total)) = (pd.current, pd.total)
-                && total > 0
-            {
-                layers.insert(id, (current, total));
-            }
-
-            let total_current: i64 = layers.values().map(|&(c, _)| c).sum();
-            let total_sum: i64 = layers.values().map(|&(_, t)| t).sum();
-
-            let status_text = if total_sum > 0 {
-                current_progress = current_progress.max(total_current as f32 / total_sum as f32);
-                let current_mib = total_current as f64 / SIZE_MB;
-                let total_mib = total_sum as f64 / SIZE_MB;
-                format!("Downloading image builder: {current_mib:.2} / {total_mib:.2} MB")
-            } else {
-                current_progress = (current_progress + 0.001).min(0.99);
-                "Downloading image builder".to_string()
-            };
-
-            if !status_text.is_empty() {
-                use std::io::{self, Write};
-                print!("\r\x1b[K{status_text}");
-                let _ = io::stdout().flush();
-            }
-
-            ui_weak.switch_state_to(UIState::DownloadingBuilder {
-                progress: Some(current_progress),
-                status: Some(status_text),
-            });
-        }
-
-        println!();
-        drop(stream);
+        pull_with_progress(&ui_weak, &image_builder).await;
 
         let exists = set_image_exists(&ui_weak, &get_image_builder, &version, &target, true).await;
         if exists {
@@ -594,6 +605,98 @@ fn on_download_builder(
         }
     });
     tokio::spawn(future);
+}
+
+/// Re-pulls a snapshot builder tag: the same tag points at a newer upstream
+/// build as snapshots roll. Removes the replaced image so stale builds do
+/// not pile up as dangling images.
+fn on_update_builder(
+    ui_weak: &slint::Weak<AppWindow>,
+    get_image_builder: &GetImageBuilderFn,
+    data: &UpdateBuilderData,
+) {
+    let version: Version = data.version.as_str().into();
+    let target: Target = data.target.as_str().into();
+
+    ui_weak.switch_state_to(UIState::DownloadingBuilder {
+        status: Some("Checking for snapshot update".into()),
+        progress: None,
+    });
+
+    tokio::spawn(clone!((ui_weak, get_image_builder), async move {
+        let image_builder = match get_image_builder(&version, &target) {
+            Ok(ib) => ib,
+            Err(e) => {
+                let msg = format!("{e}");
+                ui_weak.update_state(move |s| {
+                    s.set_notification(Notification::Error, Some(&msg));
+                    s.switch_to(UIState::Idle(None));
+                });
+                return;
+            }
+        };
+
+        let containers = match Containers::new() {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("Failed to initialize container engine: {e}");
+                ui_weak.update_state(move |s| {
+                    s.set_notification(Notification::Error, Some(&msg));
+                    s.switch_to(UIState::Idle(None));
+                });
+                return;
+            }
+        };
+
+        let tag = image_builder.tag().to_string();
+        let old_id = containers.image_id(&tag).await;
+
+        pull_with_progress(&ui_weak, &image_builder).await;
+
+        let new_id = containers.image_id(&tag).await;
+        let updated = new_id.is_some() && old_id != new_id;
+        if new_id.is_none() {
+            ui_weak.set_notification(
+                Notification::Error,
+                Some("Snapshot update failed: image missing after pull."),
+            );
+        }
+
+        let _ = set_image_exists(&ui_weak, &get_image_builder, &version, &target, false).await;
+        refresh_downloaded_builders(ui_weak.clone()).await;
+
+        if updated {
+            if let Some(old) = old_id {
+                if containers.remove_image(&old).await.is_err() {
+                    eprintln!("Failed to remove replaced snapshot builder {old}");
+                }
+            }
+            let date = containers
+                .list_images(IMAGE_NAME)
+                .await
+                .map(|images| {
+                    images
+                        .into_iter()
+                        .find(|image| image.tag == tag)
+                        .map(|image| format_image_date(image.created))
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            let msg = if date.is_empty() {
+                "Snapshot builder updated.".to_string()
+            } else {
+                format!("Snapshot builder updated to the {date} build.")
+            };
+            ui_weak.set_notification(Notification::Info, Some(msg.as_str()));
+        } else if new_id.is_some() {
+            ui_weak.set_notification(
+                Notification::Info,
+                Some("Snapshot builder is already up to date."),
+            );
+        }
+
+        ui_weak.switch_state_to(UIState::Idle(None));
+    }));
 }
 
 fn on_fetch_from_device(
@@ -1484,35 +1587,45 @@ async fn refresh_downloaded_builders(ui_weak: slint::Weak<AppWindow>) {
 
     let mut items_with_keys: Vec<(Option<(Version, Target)>, ImageBuilderItem)> = tags
         .into_iter()
-        .map(|(tag_str, size)| {
-            let size_str = human_bytes(size as f64);
-            let image_tag: ImageTag = tag_str.into();
+        .map(
+            |DownloadedImage {
+                 tag: tag_str,
+                 size,
+                 created,
+             }| {
+                let size_str = human_bytes(size as f64);
+                let image_tag: ImageTag = tag_str.into();
 
-            let (Ok(target), Ok(version)) =
-                (Target::try_from(&image_tag), Version::try_from(&image_tag))
-            else {
-                let shared_tag: SharedString = image_tag.as_ref().into();
-                return (
-                    None,
+                let (Ok(target), Ok(version)) =
+                    (Target::try_from(&image_tag), Version::try_from(&image_tag))
+                else {
+                    let shared_tag: SharedString = image_tag.as_ref().into();
+                    return (
+                        None,
+                        ImageBuilderItem {
+                            tag: shared_tag.clone(),
+                            version: shared_tag,
+                            target: SharedString::default(),
+                            size: size_str.into(),
+                            created: SharedString::default(),
+                            is_snapshot: false,
+                        },
+                    );
+                };
+
+                (
+                    Some((version.clone(), target.clone())),
                     ImageBuilderItem {
-                        tag: shared_tag.clone(),
-                        version: shared_tag,
-                        target: SharedString::default(),
+                        tag: image_tag.as_ref().into(),
+                        version: version.to_string().into(),
+                        target: target.to_string().into(),
                         size: size_str.into(),
+                        created: format_image_date(created).into(),
+                        is_snapshot: version.snapshot,
                     },
-                );
-            };
-
-            (
-                Some((version.clone(), target.clone())),
-                ImageBuilderItem {
-                    tag: image_tag.as_ref().into(),
-                    version: version.to_string().into(),
-                    target: target.to_string().into(),
-                    size: size_str.into(),
-                },
-            )
-        })
+                )
+            },
+        )
         .collect();
 
     items_with_keys.sort_by(|(ka, ia), (kb, ib)| match (ka, kb) {
@@ -1546,7 +1659,7 @@ async fn remove_orphaned_package_cache(cache: &MetadataCache) {
 
     let keep: Vec<(Version, Target)> = tags
         .into_iter()
-        .flat_map(|(tag, _)| {
+        .flat_map(|DownloadedImage { tag, .. }| {
             let image_tag: ImageTag = tag.into();
 
             if let (Ok(version), Ok(target)) =

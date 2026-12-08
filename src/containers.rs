@@ -21,6 +21,14 @@ use bollard::service::HostConfig;
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use tokio::fs;
 
+/// A downloaded image builder image: tag, size in bytes, and build time as
+/// a unix timestamp.
+pub struct DownloadedImage {
+    pub tag: String,
+    pub size: i64,
+    pub created: i64,
+}
+
 pub struct Volume {
     pub src: PathBuf,
     pub dest: PathBuf,
@@ -209,17 +217,26 @@ impl Containers {
         self.docker.ping().await.is_ok()
     }
 
-    pub async fn list_images(&self, prefix: &str) -> anyhow::Result<Vec<(String, i64)>> {
+    pub async fn list_images(&self, prefix: &str) -> anyhow::Result<Vec<DownloadedImage>> {
         let images = self.docker.list_images(None::<ListImagesOptions>).await?;
-        let mut tags = Vec::new();
+        let mut found = Vec::new();
         for img in images {
             for tag in img.repo_tags {
                 if tag.contains(prefix) {
-                    tags.push((tag, img.size));
+                    found.push(DownloadedImage {
+                        tag,
+                        size: img.size,
+                        created: img.created,
+                    });
                 }
             }
         }
-        Ok(tags)
+        Ok(found)
+    }
+
+    /// Returns the image id for `tag`, if it exists locally.
+    pub async fn image_id(&self, tag: &str) -> Option<String> {
+        self.docker.inspect_image(tag).await.ok()?.id
     }
 
     pub async fn remove_image(&self, tag: &str) -> anyhow::Result<()> {

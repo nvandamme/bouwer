@@ -85,6 +85,11 @@ export struct DownloadBuilderData {
     profile_id: string,
 }
 
+export struct UpdateBuilderData {
+    version: string,
+    target: string,
+}
+
 export struct DeleteBuilderData {
     tag: string,
     version: string,
@@ -133,6 +138,7 @@ export global StateBridge {
     callback build_path_edited(string);
     callback build_requested(BuildData);
     callback delete_builder_requested(DeleteBuilderData);
+    callback update_builder_requested(UpdateBuilderData);
     callback download_builder_requested(DownloadBuilderData);
     callback fetch_from_device_requested(FetchFromDeviceData);
     callback fetch_ssh_agent_identities_requested();
@@ -725,6 +731,13 @@ export component AppWindow inherits Window {
                                 version: root.state.selected_version,
                                 target: root.state.selected_target,
                                 profile_id: root.state.selected_id,
+                            });
+                        }
+
+                        update_builder(version, target) => {
+                            StateBridge.update_builder_requested({
+                                version: version,
+                                target: target,
                             });
                         }
                     }

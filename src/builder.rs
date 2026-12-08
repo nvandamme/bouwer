@@ -82,6 +82,10 @@ impl ImageBuilder {
         self.containers.image_exists(&self.image_tag).await
     }
 
+    pub fn tag(&self) -> &ImageTag {
+        &self.image_tag
+    }
+
     pub async fn fetch_package_list(&self, profile_id: &ProfileId) -> anyhow::Result<PackageList> {
         let stdout = {
             let stream = self

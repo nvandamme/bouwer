@@ -8,12 +8,15 @@ import {
     Palette,
     VerticalBox,
 } from "std-widgets.slint";
+import { ImageButton } from "imagebutton.slint";
 
 export struct ImageBuilderItem {
     tag: string,
     version: string,
     target: string,
     size: string,
+    created: string,
+    is_snapshot: bool,
 }
 
 export component ImageBuilderList inherits Rectangle {
@@ -21,6 +24,8 @@ export component ImageBuilderList inherits Rectangle {
     in property <bool> busy;
 
     callback delete_builder(string);
+
+    callback update_builder(string, string);
 
     background: Palette.control-background;
     border-width: 1px;
@@ -62,6 +67,32 @@ export component ImageBuilderList inherits Rectangle {
                         horizontal-alignment: right;
                         vertical-alignment: center;
                         width: 80px;
+                    }
+
+                    Text {
+                        text: item.created;
+                        overflow: elide;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        width: 90px;
+                    }
+
+                    Rectangle {
+                        width: 30px;
+                        height: 30px;
+
+                        if item.is_snapshot: ImageButton {
+                            source: @image-url("../../assets/refresh.svg");
+                            enabled: !root.busy;
+
+                            clicked => {
+                                root.update_builder(item.version, item.target);
+                            }
+
+                            Tooltip {
+                                text: @markdown("Re-download snapshot builder; replaces the local build when upstream rolled");
+                            }
+                        }
                     }
 
                     Rectangle {

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-only
 
+use chrono::{TimeZone, Utc};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Formatter};
@@ -58,6 +59,15 @@ impl From<String> for ImageTag {
     fn from(s: String) -> Self {
         Self(s)
     }
+}
+
+/// Formats an image build time (unix timestamp) as `YYYY-MM-DD`.
+/// Returns an empty string for out-of-range timestamps.
+pub fn format_image_date(created: i64) -> String {
+    Utc.timestamp_opt(created, 0)
+        .single()
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
 }
 
 #[derive(Deserialize)]
@@ -933,6 +943,13 @@ mod tests {
         assert!(rel < snap);
         assert!(branch < next);
         assert_eq!(snap, Version::from("snapshot"));
+    }
+
+    #[test]
+    fn test_format_image_date() {
+        assert_eq!(format_image_date(0), "1970-01-01");
+        assert_eq!(format_image_date(1795564340), "2026-11-24");
+        assert_eq!(format_image_date(i64::MAX), "");
     }
 
     #[test]
