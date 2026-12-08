@@ -145,20 +145,27 @@ impl MetadataCache {
 }
 
 fn parse_packages_stem(stem: &str) -> Option<(Version, Target)> {
-    let (version, rest) = {
-        let (version, rest) = stem.split_once(DELIM)?;
-        (Version::from(version), rest)
-    };
-
-    // rest = arch-subtarget-profile_id
-    let target = {
-        let mut parts = rest.splitn(3, DELIM);
-        let target = parts.next()?;
-        let subtarget = parts.next()?;
-        Target {
-            target: target.to_string(),
-            subtarget: subtarget.to_string(),
+    // The version spans 1-3 dash-separated parts ("25.12.6", "25.12.0-rc5",
+    // "25.12-SNAPSHOT"); take the longest leading run that
+    // Display-round-trips as a `Version`.
+    let parts: Vec<&str> = stem.split(DELIM).collect();
+    let mut found: Option<(Version, usize)> = None;
+    for n in 1..=3 {
+        if parts.len() < n + 2 {
+            break;
         }
+        let candidate = parts[..n].join(DELIM);
+        let version = Version::from(candidate.as_str());
+        if version.to_string() == candidate {
+            found = Some((version, n));
+        }
+    }
+    let (version, n) = found?;
+
+    // rest = target-subtarget-profile_id (the profile id is not needed)
+    let target = Target {
+        target: parts.get(n)?.to_string(),
+        subtarget: parts.get(n + 1)?.to_string(),
     };
     Some((version, target))
 }
