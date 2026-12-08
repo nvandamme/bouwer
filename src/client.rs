@@ -49,12 +49,10 @@ impl OpenWrtClient {
         let path = upstream_version_path(version);
         let url = format!("{}/{path}/.overview.json", self.base_url);
         println!("Fetching profiles from {url}");
+        let conditional = self.conditional.clone();
         let profiles = tokio::task::spawn_blocking(move || -> anyhow::Result<ProfileList> {
-            let data: OpenWrtOverview = ureq::get(&url)
-                .header("User-Agent", USER_AGENT)
-                .call()?
-                .body_mut()
-                .read_json()?;
+            let body = get_conditional(&conditional, &url)?;
+            let data: OpenWrtOverview = serde_json::from_str(&body)?;
             Ok(data.profiles)
         })
         .await??;
@@ -69,14 +67,10 @@ impl OpenWrtClient {
     pub async fn fetch_versions(&self) -> anyhow::Result<Vec<Version>> {
         let url = format!("{}/.versions.json", self.base_url);
         println!("Fetching versions from {url}");
+        let conditional = self.conditional.clone();
         let overview = tokio::task::spawn_blocking(move || {
-            Ok::<OpenWrtVersions, anyhow::Error>(
-                ureq::get(&url)
-                    .header("User-Agent", USER_AGENT)
-                    .call()?
-                    .body_mut()
-                    .read_json::<OpenWrtVersions>()?,
-            )
+            let body = get_conditional(&conditional, &url)?;
+            Ok::<OpenWrtVersions, anyhow::Error>(serde_json::from_str(&body)?)
         })
         .await??;
         // `.versions.json` lists releases only; snapshots sort on top.
@@ -103,45 +97,60 @@ impl OpenWrtClient {
         let url = format!("{}/{path}", self.base_url);
         let conditional = self.conditional.clone();
         tokio::task::spawn_blocking(move || {
-            let cached = conditional
-                .lock()
-                .expect("conditional cache lock poisoned")
-                .get(&url)
-                .cloned()
-                .unwrap_or_default();
-            let mut request = ureq::get(&url).header("User-Agent", USER_AGENT);
-            if let Some(tag) = &cached.etag {
-                request = request.header("If-None-Match", tag.as_str());
-            }
-            if let Some(modified) = &cached.last_modified {
-                request = request.header("If-Modified-Since", modified.as_str());
-            }
-            let mut response = request.call()?;
-            if response.status() == ureq::http::StatusCode::NOT_MODIFIED {
-                if cached.body.is_empty() {
-                    anyhow::bail!("snapshot revision changed without a body");
-                }
-                return Ok(cached.body);
-            }
-            let revision = response.body_mut().read_to_string()?.trim().to_string();
+            let revision = get_conditional(&conditional, &url)?.trim().to_string();
             if revision.is_empty() {
                 anyhow::bail!("empty snapshot revision");
             }
-            conditional
-                .lock()
-                .expect("conditional cache lock poisoned")
-                .insert(
-                    url,
-                    CachedResponse {
-                        etag: response_header(&response, "etag"),
-                        last_modified: response_header(&response, "last-modified"),
-                        body: revision.clone(),
-                    },
-                );
             Ok(revision)
         })
         .await?
     }
+}
+
+/// Conditional GET: sends the stored validators for `url` and reuses the
+/// body when the server answers `304 Not Modified`, so up-to-date datasets
+/// are not redownloaded. Validators live only for the session; snapshots
+/// roll, so nothing is reused across runs.
+fn get_conditional(
+    conditional: &Mutex<HashMap<String, CachedResponse>>,
+    url: &str,
+) -> anyhow::Result<String> {
+    let cached = conditional
+        .lock()
+        .expect("conditional cache lock poisoned")
+        .get(url)
+        .cloned()
+        .unwrap_or_default();
+    let mut request = ureq::get(url).header("User-Agent", USER_AGENT);
+    if let Some(tag) = &cached.etag {
+        request = request.header("If-None-Match", tag.as_str());
+    }
+    if let Some(modified) = &cached.last_modified {
+        request = request.header("If-Modified-Since", modified.as_str());
+    }
+    let mut response = request.call()?;
+    if response.status() == ureq::http::StatusCode::NOT_MODIFIED {
+        if cached.body.is_empty() {
+            anyhow::bail!("server reported Not Modified without a cached body");
+        }
+        return Ok(cached.body);
+    }
+    let body = response.body_mut().read_to_string()?;
+    if body.is_empty() {
+        anyhow::bail!("empty response body");
+    }
+    conditional
+        .lock()
+        .expect("conditional cache lock poisoned")
+        .insert(
+            url.to_string(),
+            CachedResponse {
+                etag: response_header(&response, "etag"),
+                last_modified: response_header(&response, "last-modified"),
+                body: body.clone(),
+            },
+        );
+    Ok(body)
 }
 
 /// One response header value, if present and visible as text.
@@ -226,6 +235,13 @@ mod tests {
                 .await
                 .is_err()
         );
+        let versions = client.fetch_versions().await?;
+        assert!(!versions.is_empty());
+        let profiles = client.fetch_profiles(&Version::main_snapshot()).await?;
+        let profiles_text = serde_json::to_string(&profiles)?;
+        assert!(profiles_text.len() > 1000);
+        let profiles_repeat = client.fetch_profiles(&Version::main_snapshot()).await?;
+        assert_eq!(profiles_text, serde_json::to_string(&profiles_repeat)?);
         Ok(())
     }
 }
