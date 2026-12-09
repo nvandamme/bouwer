@@ -235,8 +235,32 @@ impl Containers {
     }
 
     /// Returns the image id for `tag`, if it exists locally.
-    pub async fn image_id(&self, tag: &str) -> Option<String> {
-        self.docker.inspect_image(tag).await.ok()?.id
+    /// A missing image is `None`; other engine errors propagate so callers
+    /// never mistake "engine down" for "no image".
+    pub async fn image_id(&self, tag: &str) -> anyhow::Result<Option<String>> {
+        match self.docker.inspect_image(tag).await {
+            Ok(info) => Ok(info.id),
+            Err(BollardError::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Build time (unix) of a local image by tag or id, if it exists.
+    /// Same error contract as [`Containers::image_id`].
+    pub async fn image_created(&self, name: &str) -> anyhow::Result<Option<i64>> {
+        match self.docker.inspect_image(name).await {
+            Ok(info) => Ok(info
+                .created
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|date| date.timestamp())),
+            Err(BollardError::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub async fn remove_image(&self, tag: &str) -> anyhow::Result<()> {

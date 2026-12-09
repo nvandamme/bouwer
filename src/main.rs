@@ -498,18 +498,21 @@ fn on_delete_builder(
 }
 
 /// Pulls the builder image, reporting layer progress to the status UI.
+/// A failed pull is reported to the caller, never swallowed.
 #[allow(clippy::cast_precision_loss)]
-async fn pull_with_progress(ui_weak: &slint::Weak<AppWindow>, image_builder: &ImageBuilder) {
+async fn pull_with_progress(
+    ui_weak: &slint::Weak<AppWindow>,
+    image_builder: &ImageBuilder,
+) -> anyhow::Result<()> {
     let mut stream = image_builder.download();
     let mut current_progress = 0.0f32;
     let mut layers = HashMap::<String, (i64, i64)>::new();
 
     while let Some(pull_result) = stream.next().await {
         let Ok(info) = pull_result else {
-            let msg = format!("Pull error: {}", pull_result.unwrap_err());
-            eprintln!("{msg}");
-            ui_weak.set_notification(Notification::Error, Some(&msg));
-            break;
+            let err = pull_result.unwrap_err();
+            eprintln!("Pull error: {err}");
+            return Err(err.into());
         };
 
         if let (Some(id), Some(pd)) = (info.id, info.progress_detail.as_ref())
@@ -546,6 +549,7 @@ async fn pull_with_progress(ui_weak: &slint::Weak<AppWindow>, image_builder: &Im
 
     println!();
     drop(stream);
+    Ok(())
 }
 
 fn on_download_builder(
@@ -581,7 +585,15 @@ fn on_download_builder(
             }
         };
 
-        pull_with_progress(&ui_weak, &image_builder).await;
+        if let Err(e) = pull_with_progress(&ui_weak, &image_builder).await {
+            let msg = format!("Pull error: {e}");
+            eprintln!("{msg}");
+            ui_weak.update_state(move |s| {
+                s.set_notification(Notification::Error, Some(&msg));
+                s.switch_to(UIState::Idle(None));
+            });
+            return;
+        }
 
         let exists = set_image_exists(&ui_weak, &get_image_builder, &version, &target, true).await;
         if exists {
@@ -649,38 +661,68 @@ fn on_update_builder(
         };
 
         let tag = image_builder.tag().to_string();
-        let old_id = containers.image_id(&tag).await;
+        let old_id = match containers.image_id(&tag).await {
+            Ok(id) => id,
+            Err(e) => {
+                let msg = format!("Failed to inspect local image builder: {e}");
+                ui_weak.update_state(move |s| {
+                    s.set_notification(Notification::Error, Some(&msg));
+                    s.switch_to(UIState::Idle(None));
+                });
+                return;
+            }
+        };
 
-        pull_with_progress(&ui_weak, &image_builder).await;
-
-        let new_id = containers.image_id(&tag).await;
-        let updated = new_id.is_some() && old_id != new_id;
-        if new_id.is_none() {
-            ui_weak.set_notification(
-                Notification::Error,
-                Some("Snapshot update failed: image missing after pull."),
-            );
+        if let Err(e) = pull_with_progress(&ui_weak, &image_builder).await {
+            let msg = format!("Snapshot update failed: {e}");
+            ui_weak.update_state(move |s| {
+                s.set_notification(Notification::Error, Some(&msg));
+                s.switch_to(UIState::Idle(None));
+            });
+            return;
         }
 
-        let _ = set_image_exists(&ui_weak, &get_image_builder, &version, &target, false).await;
-        refresh_downloaded_builders(ui_weak.clone()).await;
+        let new_id = match containers.image_id(&tag).await {
+            Ok(id) => id,
+            Err(e) => {
+                let msg = format!("Failed to inspect local image builder: {e}");
+                ui_weak.update_state(move |s| {
+                    s.set_notification(Notification::Error, Some(&msg));
+                    s.switch_to(UIState::Idle(None));
+                });
+                return;
+            }
+        };
+        let Some(new) = new_id else {
+            ui_weak.update_state(|s| {
+                s.set_notification(
+                    Notification::Error,
+                    Some("Snapshot update failed: image missing after pull."),
+                );
+                s.switch_to(UIState::Idle(None));
+            });
+            return;
+        };
 
+        let updated = old_id != Some(new.clone());
         if updated {
             if let Some(old) = old_id {
                 if containers.remove_image(&old).await.is_err() {
                     eprintln!("Failed to remove replaced snapshot builder {old}");
                 }
             }
+        }
+
+        let _ = set_image_exists(&ui_weak, &get_image_builder, &version, &target, false).await;
+        refresh_downloaded_builders(ui_weak.clone()).await;
+
+        if updated {
             let date = containers
-                .list_images(IMAGE_NAME)
+                .image_created(&new)
                 .await
-                .map(|images| {
-                    images
-                        .into_iter()
-                        .find(|image| image.tag == tag)
-                        .map(|image| format_image_date(image.created))
-                        .unwrap_or_default()
-                })
+                .ok()
+                .flatten()
+                .and_then(format_image_date)
                 .unwrap_or_default();
             let msg = if date.is_empty() {
                 "Snapshot builder updated.".to_string()
@@ -688,7 +730,7 @@ fn on_update_builder(
                 format!("Snapshot builder updated to the {date} build.")
             };
             ui_weak.set_notification(Notification::Info, Some(msg.as_str()));
-        } else if new_id.is_some() {
+        } else {
             ui_weak.set_notification(
                 Notification::Info,
                 Some("Snapshot builder is already up to date."),
@@ -1620,7 +1662,7 @@ async fn refresh_downloaded_builders(ui_weak: slint::Weak<AppWindow>) {
                         version: version.to_string().into(),
                         target: target.to_string().into(),
                         size: size_str.into(),
-                        created: format_image_date(created).into(),
+                        created: format_image_date(created).unwrap_or_default().into(),
                         is_snapshot: version.snapshot,
                     },
                 )
