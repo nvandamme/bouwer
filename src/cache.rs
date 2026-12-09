@@ -145,20 +145,52 @@ impl MetadataCache {
 }
 
 fn parse_packages_stem(stem: &str) -> Option<(Version, Target)> {
-    let (version, rest) = {
-        let (version, rest) = stem.split_once(DELIM)?;
-        (Version::from(version), rest)
-    };
-
-    // rest = arch-subtarget-profile_id
-    let target = {
-        let mut parts = rest.splitn(3, DELIM);
-        let target = parts.next()?;
-        let subtarget = parts.next()?;
-        Target {
-            target: target.to_string(),
-            subtarget: subtarget.to_string(),
+    // The version spans at most two dash-separated parts ("25.12.6",
+    // "25.12.0-rc5"); try the longest leading run first so it wins over a
+    // shorter prefix that also parses as a `Version`.
+    let parts: Vec<&str> = stem.split(DELIM).collect();
+    for n in (1..=2).rev() {
+        if parts.len() < n + 2 {
+            continue;
         }
-    };
-    Some((version, target))
+        let candidate = parts[..n].join(DELIM);
+        let version = Version::from(candidate.as_str());
+        if version.to_string() == candidate {
+            return Some((
+                version,
+                Target {
+                    target: parts[n].to_string(),
+                    subtarget: parts[n + 1].to_string(),
+                },
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_packages_stem() {
+        let parsed = |stem: &str| {
+            parse_packages_stem(stem)
+                .map(|(version, target)| (version.to_string(), target.to_string()))
+        };
+        assert_eq!(
+            parsed("25.12.6-x86-64-generic"),
+            Some(("25.12.6".to_string(), "x86/64".to_string()))
+        );
+        assert_eq!(
+            parsed("25.12.0-rc5-x86-64-generic"),
+            Some(("25.12.0-rc5".to_string(), "x86/64".to_string()))
+        );
+        assert_eq!(
+            parsed("25.12.6-qualcommbe-ipq95xx-8devices_kiwi-dvk"),
+            Some(("25.12.6".to_string(), "qualcommbe/ipq95xx".to_string()))
+        );
+        assert_eq!(parsed("bogus"), None);
+        assert_eq!(parsed("25.12.6-x86"), None);
+    }
 }
