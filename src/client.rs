@@ -76,7 +76,12 @@ impl OpenWrtClient {
         // `.versions.json` lists releases only; snapshots sort on top.
         // Drop any snapshot entries upstream may list to avoid duplicates.
         let mut versions = vec![Version::main_snapshot()];
-        versions.extend(overview.snapshot_series().iter().map(Version::from));
+        versions.extend(
+            overview
+                .snapshot_series()
+                .iter()
+                .map(Version::branch_snapshot),
+        );
         versions.extend(overview.versions_list.into_iter().filter(|v| !v.snapshot));
         Ok(versions)
     }

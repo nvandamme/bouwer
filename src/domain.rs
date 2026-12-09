@@ -587,14 +587,18 @@ impl From<&Version> for ReleaseSeries {
     }
 }
 
-impl From<&ReleaseSeries> for Version {
-    fn from(s: &ReleaseSeries) -> Self {
-        if s.major == 0 && s.minor == 0 {
+impl Version {
+    /// The rolling branch-snapshot build tracking `series`
+    /// (e.g. `25.12-SNAPSHOT`, or bare `SNAPSHOT` for `0.0`).
+    /// A release series carries no patch/rc detail, so the branch snapshot
+    /// is the only `Version` a series maps to in the snapshot pipeline.
+    pub fn branch_snapshot(series: &ReleaseSeries) -> Self {
+        if series.major == 0 && series.minor == 0 {
             Self::main_snapshot()
         } else {
             Self {
-                major: s.major,
-                minor: s.minor,
+                major: series.major,
+                minor: series.minor,
                 patch: 0,
                 rc: None,
                 snapshot: true,
@@ -655,23 +659,19 @@ impl From<&str> for Target {
     }
 }
 
-/// Splits the post-`:` part of an image tag into target slug and version,
-/// matching the longest `-`-separated suffix that `Display`-round-trips as a
-/// `Version` (handles `-rcN` and case-insensitive `-SNAPSHOT` alike; longest
-/// wins so `25.12-SNAPSHOT` beats bare `SNAPSHOT`).
+/// Splits the post-`:` part of an image tag into target slug and version.
+/// Separators scan left-to-right, so the first suffix that `Display`s back
+/// to itself is the longest version match: `25.12-SNAPSHOT` beats bare
+/// `SNAPSHOT`, and a slug like `x86-64` never parses as version `64`.
 fn split_target_version(stripped: &str) -> Option<(&str, Version)> {
-    stripped
-        .rmatch_indices('-')
-        .filter_map(|(i, _)| {
-            let suffix = &stripped[i + 1..];
-            let version = Version::from(suffix);
-            version
-                .to_string()
-                .eq_ignore_ascii_case(suffix)
-                .then(|| (&stripped[..i], version, suffix.len()))
-        })
-        .max_by_key(|(_, _, len)| *len)
-        .map(|(target, version, _)| (target, version))
+    stripped.match_indices('-').find_map(|(i, _)| {
+        let suffix = &stripped[i + 1..];
+        let version = Version::from(suffix);
+        version
+            .to_string()
+            .eq_ignore_ascii_case(suffix)
+            .then_some((&stripped[..i], version))
+    })
 }
 
 impl TryFrom<&ImageTag> for Target {
@@ -973,6 +973,18 @@ mod tests {
             upcoming_version: Some("bogus".to_string()),
         };
         assert!(sparse.snapshot_series().is_empty());
+    }
+
+    #[test]
+    fn test_branch_snapshot() {
+        let series = ReleaseSeries::from("25.12");
+        let snapshot = Version::branch_snapshot(&series);
+        assert!(snapshot.snapshot && !snapshot.is_main_snapshot());
+        assert_eq!(snapshot.to_string(), "25.12-SNAPSHOT");
+
+        let main = Version::branch_snapshot(&ReleaseSeries { major: 0, minor: 0 });
+        assert!(main.is_main_snapshot());
+        assert_eq!(main.to_string(), "SNAPSHOT");
     }
 
     #[test]
