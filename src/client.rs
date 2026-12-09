@@ -176,7 +176,6 @@ fn snapshot_revision_path(version: &Version, target: &Target) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::ReleaseSeries;
 
     #[test]
     fn test_snapshot_revision_path() {
@@ -185,7 +184,7 @@ mod tests {
             snapshot_revision_path(&Version::main_snapshot(), &target),
             "snapshots/targets/x86/64/version.buildinfo"
         );
-        let branch = Version::branch_snapshot(&ReleaseSeries::from("25.12"));
+        let branch = Version::from("25.12-SNAPSHOT");
         assert_eq!(
             snapshot_revision_path(&branch, &target),
             "releases/25.12-SNAPSHOT/targets/x86/64/version.buildinfo"
@@ -209,7 +208,7 @@ mod tests {
             .fetch_snapshot_revision(&Version::main_snapshot(), &target)
             .await?;
         assert_eq!(revision, repeat);
-        let branch = Version::branch_snapshot(&ReleaseSeries::from("25.12"));
+        let branch = Version::from("25.12-SNAPSHOT");
         let branch_revision = client.fetch_snapshot_revision(&branch, &target).await?;
         assert!(
             branch_revision.starts_with('r'),
@@ -218,6 +217,12 @@ mod tests {
         assert!(
             client
                 .fetch_snapshot_revision(&Version::from("25.12.6"), &target)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .fetch_snapshot_revision(&Version::main_snapshot(), &Target::from(""))
                 .await
                 .is_err()
         );
