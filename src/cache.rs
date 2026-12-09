@@ -193,4 +193,35 @@ mod tests {
         assert_eq!(parsed("bogus"), None);
         assert_eq!(parsed("25.12.6-x86"), None);
     }
+
+    /// The parser only ever reads back stems our own writer produced.
+    /// These shapes are live-observed upstream: `-rcN` releases fill a
+    /// third of `.versions.json`, and dashed profile ids (e.g.
+    /// `8devices_kiwi-dvk`) ship in `.overview.json`.
+    #[test]
+    fn test_package_path_stem_round_trip() {
+        use std::ffi::OsStr;
+
+        let cache = MetadataCache::new(Path::new("/tmp/bouwer-cache-round-trip"));
+        for version in ["25.12.6", "25.12.0-rc5"] {
+            for profile in ["generic", "8devices_kiwi-dvk"] {
+                let path = cache.get_package_path(
+                    &Version::from(version),
+                    &Target::from("x86/64"),
+                    &ProfileId::from(profile),
+                );
+                let name = path.file_name().and_then(OsStr::to_str).expect("name");
+                let stem = name
+                    .strip_prefix(&format!("{PACKAGES_PREFIX}{DELIM}"))
+                    .and_then(|s| s.strip_suffix(SUFFIX))
+                    .expect("stem");
+                let (parsed_version, parsed_target) = parse_packages_stem(stem).expect("parse");
+                assert_eq!(
+                    (parsed_version.to_string(), parsed_target.to_string()),
+                    (version.to_string(), "x86/64".to_string()),
+                    "round trip failed for {stem}"
+                );
+            }
+        }
+    }
 }
